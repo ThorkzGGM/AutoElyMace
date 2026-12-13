@@ -1,0 +1,96 @@
+name: Port to 26.2 and build
+
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.5.1'
+
+      - name: Unzip and update to 26.2
+        run: |
+          cat > /tmp/port.py <<'EOF'
+          import glob, json, os, re, sys, zipfile
+
+          for z in glob.glob('*.zip'):
+              zipfile.ZipFile(z).extractall('unzipped')
+
+          found = [p for p in glob.glob('**/build.gradle', recursive=True)
+                   if 'loom' in open(p).read()]
+          if not found:
+              sys.exit('No Fabric build.gradle found. Upload the SOURCE code, not the mod jar.')
+          root = os.path.dirname(min(found, key=len)) or '.'
+          open('/tmp/root', 'w').write(root)
+          os.chdir(root)
+
+          def edit(path, rules):
+              s = open(path).read()
+              for old, new in rules:
+                  s = re.sub(old, new, s, flags=re.M | re.S)
+              open(path, 'w').write(s)
+
+          if 'net.fabricmc:yarn' in open('build.gradle').read():
+              sys.exit('This mod uses Yarn mappings. Migrate it to Mojang mappings first.')
+
+          edit('build.gradle', [
+              (r'''(["'])(?:net\.fabricmc\.)?fabric-loom(?:-remap)?\1''', r'\1net.fabricmc.fabric-loom\1'),
+              (r'^[ \t]*mappings[ \t(]+loom\.layered.*?^[ \t]*\}\)?[ \t]*\n', ''),
+              (r'^[ \t]*mappings[ \t(][^\n]*\n', ''),
+              (r'\bmodImplementation\b', 'implementation'),
+              (r'\bmodApi\b', 'api'),
+              (r'\bmodCompileOnly\b', 'compileOnly'),
+              (r'\bmodRuntimeOnly\b', 'runtimeOnly'),
+              (r'\bmodLocalRuntime\b', 'localRuntime'),
+              (r'\bremapJar\b', 'jar'),
+              (r'\bremapSourcesJar\b', 'sourcesJar'),
+              (r'VERSION_(17|21)\b', 'VERSION_25'),
+              (r'(release(?:\s*=\s*|\.set\()|JavaLanguageVersion\.of\()(17|21)\b', r'\g<1>25'),
+          ])
+
+          edit('gradle.properties', [
+              (r'^(minecraft_version\s*=).*?$', r'\g<1>26.2'),
+              (r'^(loader_version\s*=).*?$', r'\g<1>0.19.3'),
+              (r'^(loom_version\s*=).*?$', r'\g<1>1.17-SNAPSHOT'),
+              (r'^((?:fabric_version|fabric_api_version)\s*=).*?$', r'\g<1>0.161.1+26.2'),
+          ])
+
+          for p in glob.glob('src/**/fabric.mod.json', recursive=True):
+              d = json.load(open(p))
+              dep = d.setdefault('depends', {})
+              dep['minecraft'] = '~26.2'
+              dep['java'] = '>=25'
+              json.dump(d, open(p, 'w'), indent=2)
+
+          for p in glob.glob('src/**/*mixins*.json', recursive=True):
+              edit(p, [(r'JAVA_\d+', 'JAVA_25')])
+
+          for ext in ('accesswidener', 'classtweaker'):
+              for p in glob.glob('src/**/*.' + ext, recursive=True):
+                  edit(p, [(r'\A([^\n]*)\bnamed\b', r'\1official')])
+          EOF
+          python3 /tmp/port.py
+
+      - name: Build
+        run: |
+          cd "$(cat /tmp/root)"
+          gradle build --stacktrace
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          find . -path '*/build/libs/*.jar' ! -name '*-sources.jar' -exec cp {} "$GITHUB_WORKSPACE/out/" \;
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mod-26.2
+          path: out/*.jar
+          if-no-files-found: error
